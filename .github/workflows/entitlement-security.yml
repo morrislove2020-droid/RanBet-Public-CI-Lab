@@ -1,0 +1,262 @@
+
+name: Entitlement Security Lab
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Start isolated database
+        run: |
+          set -euo pipefail
+
+          docker pull postgres:17
+          docker network create --internal security-lab
+
+          docker run -d \
+            --name security-db \
+            --network security-lab \
+            -e POSTGRES_HOST_AUTH_METHOD=trust \
+            postgres:17
+
+          for i in $(seq 1 60); do
+            if docker exec security-db pg_isready -U postgres; then
+              exit 0
+            fi
+            sleep 2
+          done
+
+          exit 1
+
+      - name: Create synthetic security model
+        run: |
+          set -euo pipefail
+
+          docker exec -i security-db psql \
+            -U postgres -v ON_ERROR_STOP=1 <<'SQL'
+
+          CREATE ROLE lab_active LOGIN;
+          CREATE ROLE lab_expired LOGIN;
+          CREATE ROLE lab_revoked LOGIN;
+          CREATE ROLE lab_no_pass LOGIN;
+          CREATE ROLE lab_other LOGIN;
+          CREATE ROLE lab_boundary LOGIN;
+          CREATE ROLE lab_future LOGIN;
+          CREATE ROLE lab_anonymous LOGIN;
+
+          CREATE SCHEMA lab;
+
+          REVOKE ALL ON SCHEMA lab FROM PUBLIC;
+
+          CREATE TABLE lab.passes (
+            account name PRIMARY KEY,
+            starts_at timestamptz NOT NULL,
+            expires_at timestamptz NOT NULL,
+            revoked boolean NOT NULL DEFAULT false,
+            CHECK (expires_at >= starts_at)
+          );
+
+          CREATE TABLE lab.progress (
+            account name PRIMARY KEY,
+            completed integer NOT NULL
+              CHECK (completed BETWEEN 0 AND 6)
+          );
+
+          CREATE TABLE lab.content (
+            id integer PRIMARY KEY,
+            title text NOT NULL
+          );
+
+          INSERT INTO lab.passes VALUES
+            ('lab_active', now()-interval '1 day',
+              now()+interval '7 days', false),
+            ('lab_expired', now()-interval '7 days',
+              now()-interval '1 day', false),
+            ('lab_revoked', now()-interval '1 day',
+              now()+interval '7 days', true),
+            ('lab_other', now()-interval '1 day',
+              now()+interval '7 days', false),
+            ('lab_boundary', now()-interval '1 day',
+              now(), false),
+            ('lab_future', now()+interval '1 day',
+              now()+interval '7 days', false);
+
+          INSERT INTO lab.progress VALUES
+            ('lab_active', 3),
+            ('lab_other', 5);
+
+          INSERT INTO lab.content VALUES
+            (1, 'Synthetic training module');
+
+          ALTER TABLE lab.passes
+            ENABLE ROW LEVEL SECURITY;
+
+          ALTER TABLE lab.progress
+            ENABLE ROW LEVEL SECURITY;
+
+          ALTER TABLE lab.content
+            ENABLE ROW LEVEL SECURITY;
+
+          CREATE FUNCTION lab.has_access()
+          RETURNS boolean
+          LANGUAGE sql
+          SECURITY DEFINER
+          SET search_path = ''
+          AS $$
+            SELECT EXISTS (
+              SELECT 1 FROM lab.passes
+              WHERE account = session_user
+                AND revoked = false
+                AND starts_at <= statement_timestamp()
+                AND expires_at > statement_timestamp()
+            );
+          $$;
+
+          REVOKE ALL ON FUNCTION
+            lab.has_access() FROM PUBLIC;
+
+          GRANT USAGE ON SCHEMA lab TO
+            lab_active, lab_expired, lab_revoked,
+            lab_no_pass, lab_other, lab_boundary,
+            lab_future, lab_anonymous;
+
+          GRANT EXECUTE ON FUNCTION lab.has_access() TO
+            lab_active, lab_expired, lab_revoked,
+            lab_no_pass, lab_other, lab_boundary,
+            lab_future;
+
+          GRANT SELECT ON lab.content, lab.progress TO
+            lab_active, lab_expired, lab_revoked,
+            lab_no_pass, lab_other, lab_boundary,
+            lab_future;
+
+          CREATE POLICY own_progress
+          ON lab.progress FOR SELECT
+          USING (account = session_user);
+
+          CREATE POLICY active_content
+          ON lab.content FOR SELECT
+          USING (lab.has_access());
+
+          SQL
+
+      - name: Execute entitlement tests
+        run: |
+          set -euo pipefail
+
+          query() {
+            docker exec security-db psql \
+              -U "$1" -d postgres \
+              -At -v ON_ERROR_STOP=1 -c "$2"
+          }
+
+          check() {
+            local label="$1"
+            local role="$2"
+            local sql="$3"
+            local expected="$4"
+            local actual
+
+            actual=$(query "$role" "$sql")
+
+            if [ "$actual" != "$expected" ]; then
+              echo "FAIL: $label"
+              echo "Expected: $expected"
+              echo "Actual: $actual"
+              exit 1
+            fi
+
+            echo "PASS: $label"
+          }
+
+          deny() {
+            local label="$1"
+            local role="$2"
+            local sql="$3"
+            local output
+
+            if output=$(query "$role" "$sql" 2>&1); then
+              echo "FAIL: $label unexpectedly allowed"
+              exit 1
+            fi
+
+            if ! grep -qi 'permission denied' <<< "$output"; then
+              echo "FAIL: Unexpected error"
+              echo "$output"
+              exit 1
+            fi
+
+            echo "PASS: $label"
+          }
+
+          check S01-active lab_active \
+            "SELECT count(*) FROM lab.content" 1
+
+          check S02-expired lab_expired \
+            "SELECT count(*) FROM lab.content" 0
+
+          check S03-revoked lab_revoked \
+            "SELECT count(*) FROM lab.content" 0
+
+          check S04-no-pass lab_no_pass \
+            "SELECT count(*) FROM lab.content" 0
+
+          check S05-expiry-boundary lab_boundary \
+            "SELECT count(*) FROM lab.content" 0
+
+          check S06-future-start lab_future \
+            "SELECT count(*) FROM lab.content" 0
+
+          check S07-own-progress lab_active \
+            "SELECT completed FROM lab.progress" 3
+
+          check S08-cross-account lab_active \
+            "SELECT count(*) FROM lab.progress
+             WHERE account='lab_other'" 0
+
+          check S09-other-account lab_other \
+            "SELECT completed FROM lab.progress" 5
+
+          deny S10-self-grant lab_no_pass \
+            "INSERT INTO lab.passes VALUES
+             ('lab_no_pass',now(),
+              now()+interval '90 days',false)"
+
+          deny S11-extend-pass lab_active \
+            "UPDATE lab.passes
+             SET expires_at=now()+interval '90 days'"
+
+          deny S12-modify-progress lab_active \
+            "UPDATE lab.progress SET completed=6"
+
+          deny S13-delete-progress lab_active \
+            "DELETE FROM lab.progress"
+
+          deny S14-anonymous-content lab_anonymous \
+            "SELECT * FROM lab.content"
+
+          deny S15-anonymous-function lab_anonymous \
+            "SELECT lab.has_access()"
+
+          deny S16-direct-pass-read lab_active \
+            "SELECT * FROM lab.passes"
+
+          check S17-progress-preserved lab_active \
+            "SELECT completed FROM lab.progress" 3
+
+          deny S18-modify-content lab_active \
+            "UPDATE lab.content SET title='Modified'"
+
+          echo "SECURITY LAB: ALL 18 TESTS PASSED"
+
+      - name: Cleanup
+        if: always()
+        run: |
+          docker rm -f security-db || true
+          docker network rm security-lab || true
