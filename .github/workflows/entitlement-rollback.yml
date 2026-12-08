@@ -1,0 +1,473 @@
+
+name: Entitlement Rollback Lab
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  rollback:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Start isolated PostgreSQL
+        run: |
+          set -euo pipefail
+
+          docker pull postgres:17
+          docker network create --internal rollback-lab
+
+          docker run -d \
+            --name rollback-db \
+            --network rollback-lab \
+            -e POSTGRES_HOST_AUTH_METHOD=trust \
+            postgres:17
+
+          for i in $(seq 1 60); do
+            if docker exec rollback-db pg_isready -U postgres; then
+              exit 0
+            fi
+            sleep 2
+          done
+
+          exit 1
+
+      - name: Create synthetic recovery model
+        run: |
+          set -euo pipefail
+
+          docker exec -i rollback-db psql \
+            -U postgres -v ON_ERROR_STOP=1 <<'SQL'
+
+          CREATE SCHEMA lab;
+
+          CREATE TABLE lab.accounts (
+            id integer PRIMARY KEY,
+            revision bigint NOT NULL DEFAULT 0
+          );
+
+          INSERT INTO lab.accounts(id)
+          VALUES (1),(2),(3),(4),(5),(6);
+
+          CREATE TABLE lab.passes (
+            account_id integer PRIMARY KEY
+              REFERENCES lab.accounts(id),
+            expires_at timestamptz NOT NULL,
+            revoked boolean NOT NULL DEFAULT false
+          );
+
+          CREATE TABLE lab.progress (
+            account_id integer PRIMARY KEY,
+            completed integer NOT NULL
+          );
+
+          CREATE TABLE lab.payments (
+            reference text PRIMARY KEY,
+            account_id integer NOT NULL
+              REFERENCES lab.accounts(id),
+            previous_expiry timestamptz,
+            previous_revoked boolean,
+            granted_until timestamptz NOT NULL,
+            grant_revision bigint NOT NULL,
+            reversed boolean NOT NULL DEFAULT false
+          );
+
+          CREATE TABLE lab.recovery_audit (
+            request_id text PRIMARY KEY,
+            reference text UNIQUE NOT NULL
+              REFERENCES lab.payments(reference),
+            recovered_at timestamptz NOT NULL
+              DEFAULT clock_timestamp()
+          );
+
+          INSERT INTO lab.passes VALUES
+            (2,now()+interval '10 days',false),
+            (3,now()+interval '10 days',false),
+            (4,now()-interval '2 days',false),
+            (5,now()+interval '5 days',false);
+
+          INSERT INTO lab.progress VALUES
+            (1,3),(2,5),(3,2),(4,4),(5,1);
+
+          CREATE TABLE lab.baseline AS
+            SELECT * FROM lab.passes;
+
+          CREATE FUNCTION lab.grant_access(
+            p_account integer,
+            p_reference text
+          )
+          RETURNS text
+          LANGUAGE plpgsql
+          SET search_path = ''
+          AS $$
+          DECLARE
+            v_previous timestamptz;
+            v_revoked boolean;
+            v_new timestamptz;
+            v_revision bigint;
+          BEGIN
+
+            PERFORM pg_catalog.pg_advisory_xact_lock(
+              p_account::bigint
+            );
+
+            SELECT expires_at,revoked
+            INTO v_previous,v_revoked
+            FROM lab.passes
+            WHERE account_id=p_account;
+
+            IF v_revoked IS TRUE THEN
+              RAISE EXCEPTION 'Revoked account';
+            END IF;
+
+            v_new := greatest(
+              v_previous,clock_timestamp()
+            )+interval '7 days';
+
+            UPDATE lab.accounts
+            SET revision=revision+1
+            WHERE id=p_account
+            RETURNING revision INTO v_revision;
+
+            INSERT INTO lab.payments VALUES (
+              p_reference,p_account,
+              v_previous,v_revoked,
+              v_new,v_revision,false
+            );
+
+            INSERT INTO lab.passes VALUES (
+              p_account,v_new,false
+            )
+            ON CONFLICT(account_id)
+            DO UPDATE SET
+              expires_at=excluded.expires_at,
+              revoked=false;
+
+            RETURN 'granted';
+
+          END;
+          $$;
+
+          CREATE FUNCTION lab.reverse_grant(
+            p_reference text,
+            p_request text,
+            p_fail boolean DEFAULT false
+          )
+          RETURNS text
+          LANGUAGE plpgsql
+          SET search_path = ''
+          AS $$
+          DECLARE
+            v_payment lab.payments%ROWTYPE;
+            v_revision bigint;
+            v_expiry timestamptz;
+            v_revoked boolean;
+            v_existing text;
+          BEGIN
+
+            SELECT * INTO v_payment
+            FROM lab.payments
+            WHERE reference=p_reference;
+
+            IF NOT FOUND THEN
+              RAISE EXCEPTION 'Unknown payment';
+            END IF;
+
+            PERFORM pg_catalog.pg_advisory_xact_lock(
+              v_payment.account_id::bigint
+            );
+
+            SELECT * INTO v_payment
+            FROM lab.payments
+            WHERE reference=p_reference;
+
+            SELECT reference INTO v_existing
+            FROM lab.recovery_audit
+            WHERE request_id=p_request;
+
+            IF FOUND THEN
+              IF v_existing=p_reference THEN
+                RETURN 'duplicate';
+              END IF;
+
+              RAISE EXCEPTION 'Request conflict';
+            END IF;
+
+            IF v_payment.reversed THEN
+              RETURN 'already reversed';
+            END IF;
+
+            SELECT revision INTO v_revision
+            FROM lab.accounts
+            WHERE id=v_payment.account_id;
+
+            SELECT expires_at,revoked
+            INTO v_expiry,v_revoked
+            FROM lab.passes
+            WHERE account_id=v_payment.account_id;
+
+            IF v_revision IS DISTINCT FROM
+                v_payment.grant_revision
+              OR v_expiry IS DISTINCT FROM
+                v_payment.granted_until
+              OR v_revoked IS DISTINCT FROM false
+            THEN
+              RAISE EXCEPTION
+                'Manual reconciliation required';
+            END IF;
+
+            IF v_payment.previous_expiry IS NULL THEN
+
+              DELETE FROM lab.passes
+              WHERE account_id=v_payment.account_id;
+
+            ELSE
+
+              UPDATE lab.passes
+              SET expires_at=v_payment.previous_expiry,
+                  revoked=v_payment.previous_revoked
+              WHERE account_id=v_payment.account_id;
+
+            END IF;
+
+            UPDATE lab.accounts
+            SET revision=revision+1
+            WHERE id=v_payment.account_id;
+
+            UPDATE lab.payments
+            SET reversed=true
+            WHERE reference=p_reference;
+
+            INSERT INTO lab.recovery_audit(
+              request_id,reference
+            )
+            VALUES(p_request,p_reference);
+
+            IF p_fail THEN
+              RAISE EXCEPTION 'Injected recovery failure';
+            END IF;
+
+            RETURN 'reversed';
+
+          END;
+          $$;
+
+          REVOKE ALL ON SCHEMA lab FROM PUBLIC;
+
+          REVOKE ALL ON FUNCTION
+            lab.grant_access(integer,text)
+            FROM PUBLIC;
+
+          REVOKE ALL ON FUNCTION
+            lab.reverse_grant(text,text,boolean)
+            FROM PUBLIC;
+
+          CREATE ROLE lab_customer LOGIN;
+          GRANT USAGE ON SCHEMA lab TO lab_customer;
+
+          SQL
+
+      - name: Commit synthetic payment grants
+        run: |
+          set -euo pipefail
+
+          for item in \
+            "1, 'PAY-1'" \
+            "2, 'PAY-2'" \
+            "3, 'PAY-3A'" \
+            "3, 'PAY-3B'" \
+            "4, 'PAY-4'" \
+            "5, 'PAY-5'" \
+            "6, 'PAY-6'"
+          do
+            docker exec rollback-db psql \
+              -U postgres -v ON_ERROR_STOP=1 \
+              -c "SELECT lab.grant_access($item)"
+          done
+
+          echo "Synthetic grants committed"
+
+      - name: Execute post-activation recovery tests
+        run: |
+          set -euo pipefail
+
+          query() {
+            docker exec rollback-db psql \
+              -U postgres -At \
+              -v ON_ERROR_STOP=1 -c "$1"
+          }
+
+          check() {
+            local label="$1"
+            local sql="$2"
+            local expected="$3"
+            local actual
+
+            actual=$(query "$sql")
+
+            if [ "$actual" != "$expected" ]; then
+              echo "FAIL: $label"
+              echo "Expected: $expected"
+              echo "Actual: $actual"
+              exit 1
+            fi
+
+            echo "PASS: $label"
+          }
+
+          reject() {
+            local label="$1"
+            local sql="$2"
+            local expected="$3"
+            local output
+
+            if output=$(query "$sql" 2>&1); then
+              echo "FAIL: $label unexpectedly accepted"
+              exit 1
+            fi
+
+            grep -Fq "$expected" <<< "$output"
+
+            echo "PASS: $label"
+          }
+
+          check B01-new-pass-reversal \
+            "SELECT lab.reverse_grant(
+             'PAY-1','REC-1')" reversed
+
+          check B02-original-no-pass-restored \
+            "SELECT count(*) FROM lab.passes
+             WHERE account_id=1" 0
+
+          check B03-existing-pass-reversal \
+            "SELECT lab.reverse_grant(
+             'PAY-2','REC-2')" reversed
+
+          check B04-exact-expiry-restoration \
+            "SELECT p.expires_at=b.expires_at
+             AND p.revoked=b.revoked
+             FROM lab.passes p
+             JOIN lab.baseline b USING(account_id)
+             WHERE p.account_id=2" t
+
+          check B05-duplicate-request \
+            "SELECT lab.reverse_grant(
+             'PAY-2','REC-2')" duplicate
+
+          check B06-repeat-payment-reversal \
+            "SELECT lab.reverse_grant(
+             'PAY-2','REC-2-NEW')" "already reversed"
+
+          reject B07-later-purchase-protection \
+            "SELECT lab.reverse_grant(
+             'PAY-3A','REC-3')" \
+            "Manual reconciliation required"
+
+          check B08-later-purchase-preserved \
+            "SELECT p.expires_at=t.granted_until
+             FROM lab.passes p
+             JOIN lab.payments t
+             ON p.account_id=t.account_id
+             WHERE t.reference='PAY-3B'" t
+
+          check B09-expired-pass-reversal \
+            "SELECT lab.reverse_grant(
+             'PAY-4','REC-4')" reversed
+
+          check B10-original-expiry-preserved \
+            "SELECT p.expires_at=b.expires_at
+             AND p.expires_at<now()
+             FROM lab.passes p
+             JOIN lab.baseline b USING(account_id)
+             WHERE p.account_id=4" t
+
+          reject B11-injected-recovery-failure \
+            "SELECT lab.reverse_grant(
+             'PAY-5','REC-5',true)" \
+            "Injected recovery failure"
+
+          check B12-failed-reversal-pass-preserved \
+            "SELECT p.expires_at=t.granted_until
+             FROM lab.passes p
+             JOIN lab.payments t
+             ON p.account_id=t.account_id
+             WHERE t.reference='PAY-5'" t
+
+          check B13-failed-audit-rolled-back \
+            "SELECT count(*) FROM lab.recovery_audit
+             WHERE request_id='REC-5'" 0
+
+          check B14-failed-payment-state-preserved \
+            "SELECT NOT reversed FROM lab.payments
+             WHERE reference='PAY-5'" t
+
+          check B15-recovery-retry \
+            "SELECT lab.reverse_grant(
+             'PAY-5','REC-5')" reversed
+
+          reject B16-request-id-conflict \
+            "SELECT lab.reverse_grant(
+             'PAY-6','REC-2')" "Request conflict"
+
+          reject B17-unknown-payment \
+            "SELECT lab.reverse_grant(
+             'UNKNOWN','REC-X')" "Unknown payment"
+
+          if output=$(docker exec rollback-db psql \
+            -U lab_customer -d postgres \
+            -v ON_ERROR_STOP=1 \
+            -c "SELECT lab.reverse_grant(
+            'PAY-6','REC-UNAUTH')" 2>&1); then
+            echo "FAIL: Unauthorized recovery"
+            exit 1
+          fi
+
+          grep -qi 'permission denied' <<< "$output"
+
+          echo "PASS: B18-unauthorized-recovery"
+
+          check B19-progress-preserved \
+            "SELECT string_agg(
+             account_id::text||':'||completed::text,
+             ',' ORDER BY account_id)
+             FROM lab.progress" "1:3,2:5,3:2,4:4,5:1"
+
+          check B20-payment-history-preserved \
+            "SELECT count(*) FROM lab.payments" 7
+
+          check B21-audit-integrity \
+            "SELECT count(*) FROM lab.recovery_audit" 4
+
+          check B22-reversed-payment-count \
+            "SELECT count(*) FROM lab.payments
+             WHERE reversed" 4
+
+          check B23-retried-pass-restored \
+            "SELECT p.expires_at=b.expires_at
+             AND p.revoked=b.revoked
+             FROM lab.passes p
+             JOIN lab.baseline b USING(account_id)
+             WHERE p.account_id=5" t
+
+          query "UPDATE lab.passes
+                 SET revoked=true
+                 WHERE account_id=6"
+
+          reject B24-revocation-preserved \
+            "SELECT lab.reverse_grant(
+             'PAY-6','REC-6')" \
+            "Manual reconciliation required"
+
+          check B25-revoked-state-unchanged \
+            "SELECT revoked FROM lab.passes
+             WHERE account_id=6" t
+
+          echo "ROLLBACK LAB: ALL 25 TESTS PASSED"
+
+      - name: Cleanup
+        if: always()
+        run: |
+          docker rm -f rollback-db || true
+          docker network rm rollback-lab || true
