@@ -1,0 +1,416 @@
+
+name: Atomic Payment Activation Lab
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  activation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Start isolated PostgreSQL
+        run: |
+          set -euo pipefail
+
+          docker pull postgres:17
+          docker network create --internal payment-lab
+
+          docker run -d \
+            --name payment-db \
+            --network payment-lab \
+            -e POSTGRES_HOST_AUTH_METHOD=trust \
+            postgres:17
+
+          for i in $(seq 1 60); do
+            if docker exec payment-db pg_isready -U postgres; then
+              exit 0
+            fi
+            sleep 2
+          done
+
+          exit 1
+
+      - name: Create synthetic payment model
+        run: |
+          set -euo pipefail
+
+          docker exec -i payment-db psql \
+            -U postgres -v ON_ERROR_STOP=1 <<'SQL'
+
+          CREATE SCHEMA lab;
+
+          CREATE TABLE lab.accounts (
+            id integer PRIMARY KEY
+          );
+
+          INSERT INTO lab.accounts VALUES
+            (1),(2),(3),(4),(5),(6),(7);
+
+          CREATE TABLE lab.passes (
+            account_id integer PRIMARY KEY
+              REFERENCES lab.accounts(id),
+            expires_at timestamptz NOT NULL,
+            revoked boolean NOT NULL DEFAULT false
+          );
+
+          CREATE TABLE lab.progress (
+            account_id integer PRIMARY KEY
+              REFERENCES lab.accounts(id),
+            completed integer NOT NULL
+          );
+
+          CREATE TABLE lab.payments (
+            reference text PRIMARY KEY,
+            transaction_id text UNIQUE NOT NULL,
+            account_id integer NOT NULL
+              REFERENCES lab.accounts(id),
+            amount integer NOT NULL,
+            granted_until timestamptz
+          );
+
+          INSERT INTO lab.passes VALUES
+            (2,now()+interval '10 days',false),
+            (3,now()-interval '2 days',false),
+            (4,now()+interval '5 days',true);
+
+          INSERT INTO lab.progress VALUES
+            (1,3),(2,5),(3,2);
+
+          CREATE TABLE lab.baseline AS
+            SELECT * FROM lab.passes;
+
+          CREATE FUNCTION lab.activate(
+            p_account integer,
+            p_reference text,
+            p_transaction text,
+            p_amount integer,
+            p_fail boolean DEFAULT false
+          )
+          RETURNS text
+          LANGUAGE plpgsql
+          SET search_path = ''
+          AS $$
+          DECLARE
+            v_existing lab.payments%ROWTYPE;
+            v_expiry timestamptz;
+            v_now timestamptz;
+          BEGIN
+
+            IF p_account IS NULL
+              OR p_reference IS NULL
+              OR p_transaction IS NULL
+              OR p_amount IS DISTINCT FROM 1000
+            THEN
+              RAISE EXCEPTION 'Invalid payment';
+            END IF;
+
+            PERFORM pg_catalog.pg_advisory_xact_lock(
+              p_account::bigint
+            );
+
+            IF EXISTS (
+              SELECT 1 FROM lab.passes
+              WHERE account_id=p_account
+                AND revoked
+            ) THEN
+              RAISE EXCEPTION 'Revoked account';
+            END IF;
+
+            INSERT INTO lab.payments (
+              reference,transaction_id,
+              account_id,amount
+            )
+            VALUES (
+              p_reference,p_transaction,
+              p_account,p_amount
+            )
+            ON CONFLICT DO NOTHING;
+
+            IF NOT FOUND THEN
+
+              SELECT * INTO v_existing
+              FROM lab.payments
+              WHERE reference=p_reference;
+
+              IF FOUND
+                AND v_existing.transaction_id=p_transaction
+                AND v_existing.account_id=p_account
+                AND v_existing.amount=p_amount
+              THEN
+                RETURN 'duplicate';
+              END IF;
+
+              RAISE EXCEPTION 'Payment conflict';
+
+            END IF;
+
+            v_now := clock_timestamp();
+
+            INSERT INTO lab.passes AS current_pass (
+              account_id,expires_at,revoked
+            )
+            VALUES (
+              p_account,
+              v_now+interval '7 days',
+              false
+            )
+            ON CONFLICT (account_id)
+            DO UPDATE SET
+              expires_at=greatest(
+                current_pass.expires_at,v_now
+              )+interval '7 days'
+            RETURNING expires_at INTO v_expiry;
+
+            IF p_fail THEN
+              RAISE EXCEPTION 'Injected failure';
+            END IF;
+
+            UPDATE lab.payments
+            SET granted_until=v_expiry
+            WHERE reference=p_reference;
+
+            RETURN 'activated';
+
+          END;
+          $$;
+
+          REVOKE ALL ON SCHEMA lab FROM PUBLIC;
+
+          REVOKE ALL ON FUNCTION
+            lab.activate(integer,text,text,integer,boolean)
+            FROM PUBLIC;
+
+          CREATE ROLE lab_customer LOGIN;
+          GRANT USAGE ON SCHEMA lab TO lab_customer;
+
+          SQL
+
+      - name: Execute payment acceptance tests
+        run: |
+          set -euo pipefail
+
+          query() {
+            docker exec payment-db psql \
+              -U postgres -At \
+              -v ON_ERROR_STOP=1 -c "$1"
+          }
+
+          check() {
+            local label="$1"
+            local sql="$2"
+            local expected="$3"
+            local actual
+
+            actual=$(query "$sql")
+
+            if [ "$actual" != "$expected" ]; then
+              echo "FAIL: $label"
+              echo "Expected: $expected"
+              echo "Actual: $actual"
+              exit 1
+            fi
+
+            echo "PASS: $label"
+          }
+
+          reject() {
+            local label="$1"
+            local sql="$2"
+            local expected="$3"
+            local output
+
+            if output=$(query "$sql" 2>&1); then
+              echo "FAIL: $label unexpectedly accepted"
+              exit 1
+            fi
+
+            if ! grep -Fq "$expected" <<< "$output"; then
+              echo "$output"
+              exit 1
+            fi
+
+            echo "PASS: $label"
+          }
+
+          check P01-first-activation \
+            "SELECT lab.activate(1,'REF-1','TX-1',1000)" \
+            activated
+
+          check P02-seven-day-pass \
+            "SELECT expires_at BETWEEN
+             now()+interval '6 days 23 hours'
+             AND now()+interval '7 days 1 minute'
+             FROM lab.passes WHERE account_id=1" t
+
+          check P03-duplicate-payment \
+            "SELECT lab.activate(1,'REF-1','TX-1',1000)" \
+            duplicate
+
+          check P04-no-duplicate-extension \
+            "SELECT p.expires_at=t.granted_until
+             FROM lab.passes p
+             JOIN lab.payments t
+             ON p.account_id=t.account_id
+             WHERE t.reference='REF-1'" t
+
+          reject P05-cross-account-replay \
+            "SELECT lab.activate(2,'REF-1','TX-1',1000)" \
+            "Payment conflict"
+
+          reject P06-transaction-reuse \
+            "SELECT lab.activate(1,'REF-NEW','TX-1',1000)" \
+            "Payment conflict"
+
+          reject P07-reference-reuse \
+            "SELECT lab.activate(1,'REF-1','TX-NEW',1000)" \
+            "Payment conflict"
+
+          reject P08-invalid-amount \
+            "SELECT lab.activate(5,'REF-5','TX-5',500)" \
+            "Invalid payment"
+
+          check P09-active-extension \
+            "SELECT lab.activate(2,'REF-2','TX-2',1000)" \
+            activated
+
+          check P10-extension-exact \
+            "SELECT p.expires_at=b.expires_at+
+             interval '7 days'
+             FROM lab.passes p
+             JOIN lab.baseline b USING(account_id)
+             WHERE p.account_id=2" t
+
+          check P11-expired-renewal \
+            "SELECT lab.activate(3,'REF-3','TX-3',1000)" \
+            activated
+
+          check P12-renewal-expiry \
+            "SELECT expires_at BETWEEN
+             now()+interval '6 days 23 hours'
+             AND now()+interval '7 days 1 minute'
+             FROM lab.passes WHERE account_id=3" t
+
+          reject P13-revoked-protection \
+            "SELECT lab.activate(4,'REF-4','TX-4',1000)" \
+            "Revoked account"
+
+          check P14-revoked-unchanged \
+            "SELECT p.revoked AND
+             p.expires_at=b.expires_at
+             FROM lab.passes p
+             JOIN lab.baseline b USING(account_id)
+             WHERE p.account_id=4" t
+
+          reject P15-injected-failure \
+            "SELECT lab.activate(
+             5,'REF-FAIL','TX-FAIL',1000,true)" \
+            "Injected failure"
+
+          check P16-payment-rollback \
+            "SELECT count(*) FROM lab.payments
+             WHERE reference='REF-FAIL'" 0
+
+          check P17-entitlement-rollback \
+            "SELECT count(*) FROM lab.passes
+             WHERE account_id=5" 0
+
+          check P18-progress-preserved \
+            "SELECT string_agg(
+             account_id::text||':'||completed::text,
+             ',' ORDER BY account_id)
+             FROM lab.progress" "1:3,2:5,3:2"
+
+          if output=$(docker exec payment-db psql \
+            -U lab_customer -d postgres \
+            -v ON_ERROR_STOP=1 \
+            -c "SELECT lab.activate(
+            7,'REF-UNAUTH','TX-UNAUTH',1000)" 2>&1); then
+            echo "FAIL: Unauthorized activation"
+            exit 1
+          fi
+
+          grep -qi 'permission denied' <<< "$output"
+
+          echo "PASS: P19-unauthorized-activation"
+
+          echo "PAYMENT LAB: ALL 19 TESTS PASSED"
+
+      - name: Execute 20 concurrent requests
+        run: |
+          set -euo pipefail
+
+          mkdir -p concurrency-results
+          pids=()
+
+          for i in $(seq 1 20); do
+            (
+              docker exec payment-db psql \
+                -U postgres -At \
+                -v ON_ERROR_STOP=1 \
+                -c "SELECT lab.activate(
+                6,'REF-CONCURRENT',
+                'TX-CONCURRENT',1000)" \
+                > "concurrency-results/$i.txt"
+            ) &
+            pids+=("$!")
+          done
+
+          failed=0
+
+          for pid in "${pids[@]}"; do
+            wait "$pid" || failed=1
+          done
+
+          test "$failed" = 0
+
+          ACTIVATED=$(grep -hxc \
+            'activated' concurrency-results/*.txt \
+            | awk '{s+=$1} END {print s+0}')
+
+          DUPLICATES=$(grep -hxc \
+            'duplicate' concurrency-results/*.txt \
+            | awk '{s+=$1} END {print s+0}')
+
+          test "$ACTIVATED" = 1
+          test "$DUPLICATES" = 19
+
+          echo "PASS: C01 exactly one activation"
+          echo "PASS: C02 nineteen duplicate responses"
+
+          query() {
+            docker exec payment-db psql \
+              -U postgres -At \
+              -v ON_ERROR_STOP=1 -c "$1"
+          }
+
+          COUNT=$(query \
+            "SELECT count(*) FROM lab.payments
+             WHERE reference='REF-CONCURRENT'")
+
+          test "$COUNT" = 1
+
+          echo "PASS: C03 one payment record"
+
+          VALID=$(query \
+            "SELECT expires_at BETWEEN
+             now()+interval '6 days 23 hours'
+             AND now()+interval '7 days 1 minute'
+             FROM lab.passes WHERE account_id=6")
+
+          test "$VALID" = t
+
+          echo "PASS: C04 one seven-day grant"
+
+          echo "CONCURRENCY LAB: ALL FOUR CHECKS PASSED"
+          echo "FINAL RESULT: ALL 23 CHECKS PASSED"
+
+      - name: Cleanup
+        if: always()
+        run: |
+          docker rm -f payment-db || true
+          docker network rm payment-lab || true
+          rm -rf concurrency-results
