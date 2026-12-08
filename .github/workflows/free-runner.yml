@@ -1,0 +1,21 @@
+name: Free runner smoke test
+
+on:
+  push:
+    paths:
+      - '.github/workflows/free-runner.yml'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+
+    steps:
+      - name: Verify Linux runner
+        run: |
+          set -eu
+          test "$(uname -s)" = Linux
+          echo 'PASS: standard Linux runner executed'
