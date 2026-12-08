@@ -1,0 +1,115 @@
+
+name: PostgreSQL Recovery Lab
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  recovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Start isolated PostgreSQL
+        run: |
+          set -euo pipefail
+
+          docker pull postgres:17
+          docker network create --internal recovery-lab
+
+          docker run -d \
+            --name recovery-db \
+            --network recovery-lab \
+            -e POSTGRES_HOST_AUTH_METHOD=trust \
+            postgres:17
+
+          for i in $(seq 1 60); do
+            if docker exec recovery-db pg_isready -U postgres; then
+              echo "R01 PASS: PostgreSQL ready"
+              exit 0
+            fi
+            sleep 2
+          done
+
+          exit 1
+
+      - name: Create synthetic database
+        run: |
+          set -euo pipefail
+
+          docker exec recovery-db createdb -U postgres synthetic_lab
+
+          docker exec -i recovery-db psql \
+            -U postgres -d synthetic_lab \
+            -v ON_ERROR_STOP=1 <<'SQL'
+          CREATE TABLE training_passes (
+            id integer PRIMARY KEY,
+            state text NOT NULL
+              CHECK (state IN ('active','expired','revoked'))
+          );
+
+          INSERT INTO training_passes VALUES
+            (1, 'active'),
+            (2, 'expired'),
+            (3, 'revoked');
+          SQL
+
+          echo "R02 PASS: Synthetic fixtures created"
+
+      - name: Generate database backup
+        run: |
+          set -euo pipefail
+
+          docker exec recovery-db pg_dump \
+            -U postgres -Fc synthetic_lab > backup.dump
+
+          test -s backup.dump
+
+          sha256sum backup.dump
+
+          echo "R03 PASS: Backup generated"
+
+      - name: Restore into separate database
+        run: |
+          set -euo pipefail
+
+          docker exec recovery-db createdb \
+            -U postgres restored_lab
+
+          docker exec -i recovery-db pg_restore \
+            -U postgres -d restored_lab \
+            --exit-on-error < backup.dump
+
+          echo "R04 PASS: Database restored"
+
+      - name: Verify restored data
+        run: |
+          set -euo pipefail
+
+          QUERY="SELECT id,state FROM training_passes ORDER BY id;"
+
+          ORIGINAL=$(docker exec recovery-db psql \
+            -U postgres -d synthetic_lab -At \
+            -c "$QUERY")
+
+          RESTORED=$(docker exec recovery-db psql \
+            -U postgres -d restored_lab -At \
+            -c "$QUERY")
+
+          EXPECTED=$(printf '1|active\n2|expired\n3|revoked')
+
+          test "$ORIGINAL" = "$EXPECTED"
+          test "$RESTORED" = "$EXPECTED"
+
+          echo "$RESTORED"
+          echo "R05 PASS: Restored records verified"
+          echo "RECOVERY LAB: ALL FIVE CHECKS PASSED"
+
+      - name: Cleanup
+        if: always()
+        run: |
+          docker rm -f recovery-db || true
+          docker network rm recovery-lab || true
+          rm -f backup.dump
